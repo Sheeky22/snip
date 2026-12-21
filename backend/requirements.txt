@@ -1,0 +1,4 @@
+httpx
+pyjwt[crypto]
+qrcode>=8.0
+boto3>=1.35
