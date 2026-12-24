@@ -15,4 +15,5 @@ dependencies = [
     "python-dotenv>=1.2.1",
     "sqlmodel>=0.0.34",
     "redis>=7.0.1",
+    "aio-pika>=9.5.5",
 ]

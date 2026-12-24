@@ -44,3 +44,8 @@ def presign_qr(object_key: str, download: bool = False) -> str:
         return client.generate_presigned_url("get_object", Params=params, ExpiresIn=300)
     except Exception as exc:
         raise HTTPException(502, "Could not create a temporary QR code URL.") from exc
+
+
+def delete_qr(object_key: str) -> None:
+    client, bucket = _settings()
+    client.delete_object(Bucket=bucket, Key=object_key)

@@ -29,6 +29,7 @@ function AuthTitle({ title, description }: { title: string; description: string 
 }
 
 type TokenResponse = { token?: string; token_hash?: string }
+type LoginChallengeResponse = { challenge_id?: string }
 
 function readToken(response: TokenResponse): string {
   const token = response.token_hash ?? response.token
@@ -36,10 +37,19 @@ function readToken(response: TokenResponse): string {
   return token
 }
 
+function readChallengeId(response: LoginChallengeResponse): string {
+  if (!response.challenge_id) throw new Error('The server did not start OTP verification.')
+  return response.challenge_id
+}
+
 export function LoginPage() {
   const [email, setEmail] = useState('')
   const [pwd, setPwd] = useState('')
+  const [otp, setOtp] = useState('')
+  const [challengeId, setChallengeId] = useState('')
+  const [otpStep, setOtpStep] = useState(false)
   const [error, setError] = useState('')
+  const [flowMessage, setFlowMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const auth = useAuth()
   const location = useLocation()
@@ -53,12 +63,15 @@ export function LoginPage() {
     setError('')
     setBusy(true)
     try {
-      const response = await apiRequest<TokenResponse>('/auth/login', {
+      const response = await apiRequest<LoginChallengeResponse>('/auth/login', {
         method: 'POST',
         body: { email, pwd },
       })
-      const role = auth.signIn(readToken(response))
-      navigate(getLandingPath(role), { replace: true })
+      setChallengeId(readChallengeId(response))
+      setPwd('')
+      setOtp('')
+      setFlowMessage(`We sent a verification code to ${email}.`)
+      setOtpStep(true)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Unable to sign in.')
     } finally {
@@ -66,20 +79,99 @@ export function LoginPage() {
     }
   }
 
+  async function verifyOtp(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setError('')
+    setBusy(true)
+    try {
+      const response = await apiRequest<TokenResponse>('/auth/login/otp/verify', {
+        method: 'POST',
+        body: { challenge_id: challengeId, otp },
+      })
+      const role = auth.signIn(readToken(response))
+      navigate(getLandingPath(role), { replace: true })
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Unable to verify the code.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function resendOtp() {
+    if (!challengeId) {
+      setError('Sign in with your password again to request a new code.')
+      setOtpStep(false)
+      return
+    }
+    setError('')
+    setBusy(true)
+    try {
+      const response = await apiRequest<LoginChallengeResponse>('/auth/login/otp/resend', {
+        method: 'POST',
+        body: { challenge_id: challengeId },
+      })
+      setChallengeId(readChallengeId(response))
+      setOtp('')
+      setFlowMessage(`A new verification code was sent to ${email}.`)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Unable to resend the code.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function returnToPasswordStep() {
+    setOtpStep(false)
+    setChallengeId('')
+    setOtp('')
+    setError('')
+    setFlowMessage('')
+  }
+
   return (
     <AuthFrame footer={<>New to Snip? <Link className="font-bold text-indigo-700 hover:underline" to="/signup">Create a company</Link></>}>
       <AuthTitle title="Sign in to Snip" description="Use your company account to open your workspaces." />
       {locationError && <div className="mb-5"><Alert>{locationError}</Alert></div>}
-      {notice && <div className="mb-5"><Alert tone="success">{notice}</Alert></div>}
+      {(flowMessage || notice) && <div className="mb-5"><Alert tone="success">{flowMessage || notice}</Alert></div>}
       {error && <div className="mb-5"><Alert>{error}</Alert></div>}
-      <form className="space-y-4" onSubmit={submit}>
-        <Field label="Work email" type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} />
-        <Field label="Password" type="password" autoComplete="current-password" required value={pwd} onChange={(event) => setPwd(event.target.value)} />
-        <div className="flex justify-end">
-          <Link className="text-sm font-semibold text-indigo-700 hover:underline" to="/forgot-password">Forgot password?</Link>
-        </div>
-        <Button className="w-full" type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in with password'}</Button>
-      </form>
+      {otpStep ? (
+        <>
+          <form className="space-y-4" onSubmit={verifyOtp}>
+            <Field
+              label="Email verification code"
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              pattern="[0-9]{6}"
+              maxLength={6}
+              required
+              autoFocus
+              value={otp}
+              onChange={(event) => setOtp(event.target.value)}
+            />
+            <Button className="w-full" type="submit" disabled={busy}>
+              {busy ? 'Verifying…' : 'Verify and sign in'}
+            </Button>
+          </form>
+          <div className="mt-4 flex justify-between text-sm">
+            <Button className="px-0" variant="plain" type="button" disabled={busy} onClick={resendOtp}>
+              Resend code
+            </Button>
+            <Button className="px-0" variant="plain" type="button" disabled={busy} onClick={returnToPasswordStep}>
+              Back to sign in
+            </Button>
+          </div>
+        </>
+      ) : (
+        <form className="space-y-4" onSubmit={submit}>
+          <Field label="Work email" type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} />
+          <Field label="Password" type="password" autoComplete="current-password" required value={pwd} onChange={(event) => setPwd(event.target.value)} />
+          <div className="flex justify-end">
+            <Link className="text-sm font-semibold text-indigo-700 hover:underline" to="/forgot-password">Forgot password?</Link>
+          </div>
+          <Button className="w-full" type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in with password'}</Button>
+        </form>
+      )}
       <div className="my-5 flex items-center gap-3 text-xs font-medium text-slate-400">
         <span className="h-px flex-1 bg-slate-200" /> OR <span className="h-px flex-1 bg-slate-200" />
       </div>

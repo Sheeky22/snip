@@ -4,13 +4,15 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pwdlib import PasswordHash
 import jwt
 from datetime import datetime, timezone, timedelta
+from uuid import UUID
 from dotenv import load_dotenv
-from fastapi import HTTPException, Depends
+from fastapi import HTTPException, Depends, Response
 from sqlmodel import select, Session
 
 from db import get_session
-from models import UserSessions
-from schema import SignUpResponse, JWTPayload
+from models import Status, User, UserSessions
+from schema import SignUpResponse, JWTPayload, UserRole
+from rate_limit import check_user_limit
 
 SESSION_EXPIRIY_TIME_DAY=7
 
@@ -80,8 +82,10 @@ def verify_jwt_token(token: str):
         )
 
 security = HTTPBearer()
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security)
+async def get_current_user(
+    response: Response,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    session: Session = Depends(get_session),
 ):
     token = credentials.credentials
 
@@ -92,4 +96,25 @@ def get_current_user(
             detail="Access token required"
         )
 
-    return JWTPayload.model_validate(payload)
+    current_user = JWTPayload.model_validate(payload)
+    try:
+        session_id = UUID(payload["sid"])
+        db_session = session.exec(select(UserSessions).where(UserSessions.sid == session_id)).first()
+        user = session.get(User, current_user.id)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid access session.") from exc
+    now = datetime.now(timezone.utc)
+    if (
+        not db_session
+        or db_session.revoked_at is not None
+        or db_session.expires_at <= now
+        or not user
+        or user.status != Status.ACTIVE
+        or str(user.tenant_id) != current_user.tenant_id
+    ):
+        raise HTTPException(status_code=401, detail="Access session is no longer active.")
+    # Roles can change while a JWT is still valid, so authorize with the
+    # current database role instead of a stale token claim.
+    current_user.role = UserRole(user.role.value)
+    await check_user_limit(current_user.id, response)
+    return current_user

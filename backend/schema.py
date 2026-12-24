@@ -1,9 +1,10 @@
 from datetime import datetime
 from enum import Enum
+from typing import Annotated
 from uuid import UUID
 
 from sqlmodel import SQLModel, Field
-from pydantic import EmailStr, ConfigDict
+from pydantic import EmailStr, ConfigDict, StringConstraints
 
 from models import WorkspaceRoleStatus, WorkspaceRole, User, Workspace
 
@@ -56,6 +57,13 @@ class UserLogin(SQLModel):
     email: EmailStr
     pwd: str
 
+class LoginOTPResend(SQLModel):
+    challenge_id: UUID
+
+class LoginOTPVerify(SQLModel):
+    challenge_id: UUID
+    otp: Annotated[str, StringConstraints(min_length=6, max_length=6, pattern=r"^\d{6}$")]
+
 class Invite(SQLModel):
     name: str
     email: str
@@ -68,6 +76,9 @@ class InviteRevoke(SQLModel):
 
 class InviteResend(SQLModel):
     id: str
+
+class UserRoleUpdate(SQLModel):
+    role: UserRole
 
 class MagicLinkAccept(SQLModel):
     token: str
@@ -125,6 +136,7 @@ class UpdateWorkspace(SQLModel):
 class LinkCreate(SQLModel):
     workspace_id: UUID
     destination_url: str
+    max_clicks_per_min: int = Field(gt=0)
     expires_at: datetime | None = None
 
 class LinkUpdate(SQLModel):
@@ -133,3 +145,17 @@ class LinkUpdate(SQLModel):
 class LinkShareCreate(SQLModel):
     user_ids: list[UUID]
     expires_at: datetime
+
+
+class ReportCreate(SQLModel):
+    workspace_id: UUID
+    start_at: datetime
+    end_at: datetime
+    format: str
+    email_notification: bool = False
+
+
+class NotificationPreferenceUpdate(SQLModel):
+    event_type: str
+    in_app: bool
+    email: bool

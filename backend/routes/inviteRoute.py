@@ -1,10 +1,10 @@
 from datetime import datetime, timezone, timedelta
 from uuid import UUID
 
-from fastapi import Depends, APIRouter, HTTPException
+from fastapi import Depends, APIRouter, HTTPException, Response
 from sqlmodel import Session, select
 
-from auth import hash_pwd, gen_access_jwt_token, get_current_user
+from auth import hash_pwd, gen_access_jwt_token
 from db import get_session
 from magicLinkService import (
     INVITE_EXPIRIES_HOURS,
@@ -28,13 +28,12 @@ from schema import (
     Status,
     UserRole,
 )
+from rate_limit import check_invite_resend_limit
 
 router = APIRouter(prefix="/invite", tags=["invite"])
 
 
 def admin_for_tenant(payload: JWTPayload, target: User):
-    # if payload.role != UserRole.ADMIN:
-    #     raise HTTPException(status_code=403, detail="Admin access required.")
     if payload.tenant_id != str(target.tenant_id):
         raise HTTPException(status_code=403, detail="Invalid tenant.")
 
@@ -56,10 +55,8 @@ def check_company_email(email: str, tenant: Tenants):
 async def invite_user(
     invite: Invite,
     session: Session = Depends(get_session),
-    payload: JWTPayload = Depends(require_permission("invite:send")),
+    payload: JWTPayload = Depends(require_permission("tenant:members:invite")),
 ):
-    # if payload.role != UserRole.ADMIN:
-    #     raise HTTPException(status_code=403, detail="Admin access required.")
     valid_expiry(invite.invite_expiry_time)
     if invite.role == UserRole.ADMIN:
         raise HTTPException(status_code=422, detail="Invites cannot assign the admin role.")
@@ -93,8 +90,9 @@ async def invite_user(
 @router.post("/resend")
 async def invite_resend(
     request: InviteResend,
+    response: Response,
     session: Session = Depends(get_session),
-    payload: JWTPayload = Depends(get_current_user),
+    payload: JWTPayload = Depends(require_permission("tenant:members:resend")),
 ):
     user = session.get(User, UUID(request.id))
     if not user:
@@ -104,6 +102,7 @@ async def invite_resend(
         raise HTTPException(status_code=409, detail="Only pending invitations can be resent.")
     if not user.invite_expiry_time or user.invite_expiry_time <= datetime.now(timezone.utc):
         raise HTTPException(status_code=409, detail="This invitation has expired; start a fresh invitation.")
+    await check_invite_resend_limit(str(user.id), response)
     expiry_minutes = max(1, int((user.invite_expiry_time - datetime.now(timezone.utc)).total_seconds() // 60))
     await issue_magic_link(session, user, MagicLinkPurpose.INVITE, expiry_minutes, is_resend=True)
     return {"message": "Invitation email resent.", "user": user}
@@ -113,7 +112,7 @@ async def invite_resend(
 async def invite_again(
     request: InviteAgain,
     session: Session = Depends(get_session),
-    payload: JWTPayload = Depends(require_permission("invite:send")),
+    payload: JWTPayload = Depends(require_permission("tenant:members:invite")),
 ):
     valid_expiry(request.invite_expiry_time)
     user = session.get(User, UUID(request.user_id))
@@ -141,7 +140,7 @@ async def invite_again(
 def invite_revoke(
     request: InviteRevoke,
     session: Session = Depends(get_session),
-    payload: JWTPayload = Depends(require_permission("invite:send")),
+    payload: JWTPayload = Depends(require_permission("tenant:members:revoke")),
 ):
     user = session.get(User, UUID(request.id))
     if not user:
@@ -188,7 +187,7 @@ def accept_invite(request: MagicLinkAccept, session: Session = Depends(get_sessi
 async def send_password_reset_link(
     user_id: UUID,
     session: Session = Depends(get_session),
-    payload: JWTPayload = Depends(get_current_user),
+    payload: JWTPayload = Depends(require_permission("tenant:members:password-reset")),
 ):
     user = session.get(User, user_id)
     if not user:
@@ -217,61 +216,3 @@ def complete_password_reset_link(request: MagicLinkAccept, session: Session = De
     session.add(link)
     session.commit()
     return {"message": "Password updated successfully."}
-
-
-# @router.get("/members")
-# def list_members(
-#     session: Session = Depends(get_session),
-#     payload: JWTPayload = Depends(require_permission("members:read")),
-# ):
-#     members = session.exec(select(User).where(User.tenant_id == UUID(payload.tenant_id))).all()
-#     now = datetime.now(timezone.utc)
-#     return [
-#         {
-#             "id": member.id,
-#             "name": member.name,
-#             "email": member.email,
-#             "role": member.role,
-#             "status": "invite_expired" if member.status == Status.INVITED and member.invite_expiry_time and member.invite_expiry_time <= now else member.status.value,
-#         }
-#         for member in members
-#     ]
-#
-#
-# @router.post("/members/{user_id}/disable")
-# def disable_member(
-#     user_id: UUID,
-#     session: Session = Depends(get_session),
-#     payload: JWTPayload = Depends(require_permission("member:update")),
-# ):
-#     user = session.get(User, user_id)
-#     if not user:
-#         raise HTTPException(status_code=404, detail="User not found.")
-#     admin_for_tenant(payload, user)
-#     if str(user.id) == payload.id:
-#         raise HTTPException(status_code=409, detail="This account cannot be disabled here.")
-#     revoke_magic_links(session, user.id, MagicLinkPurpose.INVITE)
-#     revoke_magic_links(session, user.id, MagicLinkPurpose.ADMIN_PASSWORD_RESET)
-#     user.status = Status.DISABLE
-#     user.invite_expiry_time = None
-#     session.add(user)
-#     session.commit()
-#     return {"message": "Member disabled.", "user": user}
-#
-#
-# @router.post("/members/{user_id}/enable")
-# def enable_member(
-#     user_id: UUID,
-#     session: Session = Depends(get_session),
-#     payload: JWTPayload = Depends(require_permission("member:update")),
-# ):
-#     user = session.get(User, user_id)
-#     if not user:
-#         raise HTTPException(status_code=404, detail="User not found.")
-#     admin_for_tenant(payload, user)
-#     if user.status != Status.DISABLE:
-#         raise HTTPException(status_code=409, detail="Only disabled members can be enabled.")
-#     user.status = Status.ACTIVE
-#     session.add(user)
-#     session.commit()
-#     return {"message": "Member enabled.", "user": user}

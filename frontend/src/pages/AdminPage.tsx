@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { Alert, Button, Field, PageHeading } from '../components/ui'
 import { apiRequest } from '../lib/api'
 import { memberActions, type MemberAction, type MemberStatus } from '../lib/workflows'
+import { useAuth } from '../auth/useAuth'
 
 type AdminMember = {
   id: string
@@ -52,6 +53,7 @@ const actionLabels: Record<MemberAction, string> = {
 }
 
 export function AdminPage() {
+  const { userId } = useAuth()
   const [members, setMembers] = useState<AdminMember[]>([])
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -60,12 +62,13 @@ export function AdminPage() {
   const [invite, setInvite] = useState<InviteForm>(emptyInvite)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [resendBlocked, setResendBlocked] = useState<Record<string, boolean>>({})
 
   const loadMembers = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
-      setMembers(await apiRequest<AdminMember[]>('/invite/members'))
+      setMembers(await apiRequest<AdminMember[]>('/members/'))
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not load company members.')
     } finally {
@@ -75,7 +78,7 @@ export function AdminPage() {
 
   useEffect(() => {
     let active = true
-    apiRequest<AdminMember[]>('/invite/members')
+    apiRequest<AdminMember[]>('/members/')
       .then((result) => {
         if (active) setMembers(result)
       })
@@ -117,7 +120,7 @@ export function AdminPage() {
     setNotice('')
     try {
       if (action === 'disable' || action === 'enable') {
-        await apiRequest(`/invite/members/${encodeURIComponent(member.id)}/${action}`, { method: 'POST' })
+        await apiRequest(`/members/${encodeURIComponent(member.id)}/${action}`, { method: 'POST' })
       } else if (action === 'resend') {
         await apiRequest('/invite/resend', { method: 'POST', body: { id: member.id } })
       } else if (action === 'revoke') {
@@ -131,7 +134,27 @@ export function AdminPage() {
       setNotice(`${actionLabels[action]} completed for ${member.name}.`)
       await loadMembers()
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : `Could not ${actionLabels[action].toLowerCase()} this member.`)
+      const message = reason instanceof Error ? reason.message : `Could not ${actionLabels[action].toLowerCase()} this member.`
+      if (action === 'resend' && message.startsWith('Invite resend limit reached.')) {
+        setResendBlocked((current) => ({ ...current, [member.id]: true }))
+      }
+      setError(message)
+    } finally {
+      setBusyMember(null)
+    }
+  }
+
+  async function changeRole(member: AdminMember, role: AdminMember['role']) {
+    if (role === member.role) return
+    setBusyMember(member.id)
+    setError('')
+    setNotice('')
+    try {
+      await apiRequest(`/members/${encodeURIComponent(member.id)}/role`, { method: 'PATCH', body: { role } })
+      setNotice(`Role updated for ${member.name}.`)
+      await loadMembers()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not update this member role.')
     } finally {
       setBusyMember(null)
     }
@@ -186,7 +209,18 @@ export function AdminPage() {
                       <p className="text-xs text-slate-500">{member.email}</p>
                     </td>
                     <td className="px-5 py-4">
-                      <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold capitalize text-slate-700">{member.role}</span>
+                      <select
+                        aria-label={`Company role for ${member.name}`}
+                        className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold capitalize text-slate-700 disabled:opacity-60"
+                        value={member.role}
+                        disabled={member.id === userId || member.status === 'disabled' || busyMember === member.id}
+                        onChange={(event) => void changeRole(member, event.target.value as AdminMember['role'])}
+                      >
+                        <option value="admin">Admin</option>
+                        <option value="coordinator">Coordinator</option>
+                        <option value="member">Member</option>
+                        <option value="viewer">Viewer</option>
+                      </select>
                     </td>
                     <td className="px-5 py-4">
                       <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ring-inset ${statusStyles[member.status]}`}>{statusNames[member.status]}</span>
@@ -198,13 +232,15 @@ export function AdminPage() {
                             key={action}
                             variant={action === 'disable' || action === 'revoke' ? 'danger' : action === 'invite-again' ? 'primary' : 'secondary'}
                             className="min-h-9 px-3 py-1.5 text-xs"
-                            disabled={busyMember === member.id}
+                            disabled={busyMember === member.id || (action === 'resend' && resendBlocked[member.id])}
+                            title={(action === 'resend' && resendBlocked[member.id]) ? 'Daily resend limit reached. Try again after the limit resets.' : undefined}
                             onClick={() => void performAction(member, action)}
                           >
                             {busyMember === member.id ? 'Working…' : actionLabels[action]}
                           </Button>
                         ))}
                       </div>
+                      {resendBlocked[member.id] && <p className="mt-1 text-right text-xs text-rose-700">Daily resend limit reached. Try again after the limit resets.</p>}
                     </td>
                   </tr>
                   )

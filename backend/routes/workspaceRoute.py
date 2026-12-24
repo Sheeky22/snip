@@ -11,6 +11,7 @@ from models import (
     WorkspaceRoleStatus,
 )
 from schema import AddMember, CreateWorkspace, JWTPayload, UpdateWorkspace
+from rbac import authorize_workspace, require_permission
 
 router = APIRouter(prefix="/workspace", tags=["workspace"])
 
@@ -23,13 +24,8 @@ def _workspace_member(session: Session, workspace: Workspace, user_id: UUID):
     )).first()
 
 
-def _editable_workspace(session: Session, workspace_id: UUID, payload: JWTPayload):
-    workspace = session.get(Workspace, workspace_id)
-    if not workspace or workspace.deleted_at or str(workspace.tenant_id) != payload.tenant_id:
-        raise HTTPException(404, "Workspace not found.")
-    if payload.role != UserRole.COORDINATOR or str(workspace.coordinator_id) != payload.id:
-        raise HTTPException(403, "Only this workspace's coordinator can manage it.")
-    return workspace
+def _editable_workspace(session: Session, workspace_id: UUID, payload: JWTPayload, permission: str):
+    return authorize_workspace(session, workspace_id, payload, permission).workspace
 
 
 def _validate_members(session: Session, tenant_id: UUID, members):
@@ -70,9 +66,7 @@ def _workspace_data(session: Session, workspace: Workspace, membership: Workspac
 
 
 @router.get("/eligible-members")
-def get_eligible_members(session: Session = Depends(get_session), payload: JWTPayload = Depends(get_current_user)):
-    if payload.role != UserRole.COORDINATOR:
-        raise HTTPException(403, "Only coordinators can add workspace members.")
+def get_eligible_members(session: Session = Depends(get_session), payload: JWTPayload = Depends(require_permission("workspace:create"))):
     users = session.exec(select(User).where(
         User.tenant_id == UUID(payload.tenant_id), User.status == Status.ACTIVE,
         User.id != UUID(payload.id), User.role != UserRole.ADMIN,
@@ -81,9 +75,7 @@ def get_eligible_members(session: Session = Depends(get_session), payload: JWTPa
 
 
 @router.post("/create")
-def create_workspace(req: CreateWorkspace, session: Session = Depends(get_session), payload: JWTPayload = Depends(get_current_user)):
-    if payload.role != UserRole.COORDINATOR:
-        raise HTTPException(403, "Only coordinators can create workspaces.")
+def create_workspace(req: CreateWorkspace, session: Session = Depends(get_session), payload: JWTPayload = Depends(require_permission("workspace:create"))):
     tenant_id = UUID(payload.tenant_id)
     coordinator_id = UUID(payload.id)
     members = _validate_members(session, tenant_id, req.member)
@@ -103,6 +95,8 @@ def create_workspace(req: CreateWorkspace, session: Session = Depends(get_sessio
 
 @router.get("/")
 def get_workspaces(session: Session = Depends(get_session), payload: JWTPayload = Depends(get_current_user)):
+    if payload.role == UserRole.ADMIN:
+        raise HTTPException(403, "Company admins do not have workspace access.")
     query = select(Workspace, WorkspaceMembers).join(
         WorkspaceMembers, Workspace.id == WorkspaceMembers.workspace_id
     ).where(
@@ -116,18 +110,13 @@ def get_workspaces(session: Session = Depends(get_session), payload: JWTPayload 
 
 @router.get("/{workspace_id}")
 def get_workspace(workspace_id: UUID, session: Session = Depends(get_session), payload: JWTPayload = Depends(get_current_user)):
-    workspace = session.get(Workspace, workspace_id)
-    if not workspace or workspace.deleted_at or workspace.tenant_id != UUID(payload.tenant_id):
-        raise HTTPException(404, "Workspace not found.")
-    membership = _workspace_member(session, workspace, UUID(payload.id))
-    if not membership:
-        raise HTTPException(403, "You are not a member of this workspace.")
-    return _workspace_data(session, workspace, membership)
+    access = authorize_workspace(session, workspace_id, payload, "workspace:read")
+    return _workspace_data(session, access.workspace, access.membership)
 
 
 @router.patch("/{workspace_id}")
 def update_workspace(workspace_id: UUID, req: UpdateWorkspace, session: Session = Depends(get_session), payload: JWTPayload = Depends(get_current_user)):
-    workspace = _editable_workspace(session, workspace_id, payload)
+    workspace = _editable_workspace(session, workspace_id, payload, "workspace:update")
     if not req.name.strip():
         raise HTTPException(422, "Workspace name cannot be empty.")
     workspace.workspace_name = req.name.strip()
@@ -140,7 +129,7 @@ def update_workspace(workspace_id: UUID, req: UpdateWorkspace, session: Session 
 
 @router.post("/{workspace_id}/members")
 def add_members(workspace_id: UUID, req: AddMember, session: Session = Depends(get_session), payload: JWTPayload = Depends(get_current_user)):
-    workspace = _editable_workspace(session, workspace_id, payload)
+    workspace = _editable_workspace(session, workspace_id, payload, "workspace:members:manage")
     members = _validate_members(session, workspace.tenant_id, req.member)
     existing = {m.user_id for m in session.exec(select(WorkspaceMembers).where(WorkspaceMembers.workspace_id == workspace.id)).all()}
     for user, role in members:
@@ -154,7 +143,7 @@ def add_members(workspace_id: UUID, req: AddMember, session: Session = Depends(g
 
 @router.delete("/{workspace_id}/members/{user_id}")
 def remove_member(workspace_id: UUID, user_id: UUID, session: Session = Depends(get_session), payload: JWTPayload = Depends(get_current_user)):
-    workspace = _editable_workspace(session, workspace_id, payload)
+    workspace = _editable_workspace(session, workspace_id, payload, "workspace:members:manage")
     if user_id == workspace.coordinator_id:
         raise HTTPException(409, "The workspace coordinator cannot remove themselves.")
     membership = session.exec(select(WorkspaceMembers).where(
@@ -171,7 +160,7 @@ def remove_member(workspace_id: UUID, user_id: UUID, session: Session = Depends(
 
 @router.delete("/{workspace_id}")
 def delete_workspace(workspace_id: UUID, session: Session = Depends(get_session), payload: JWTPayload = Depends(get_current_user)):
-    workspace = _editable_workspace(session, workspace_id, payload)
+    workspace = _editable_workspace(session, workspace_id, payload, "workspace:archive")
     workspace.deleted_at = datetime.now(timezone.utc)
     session.add(workspace)
     session.commit()
