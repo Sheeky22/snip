@@ -1,25 +1,53 @@
 # Snip URL Shortener
 
-Snip is a multi-tenant URL shortener with company workspaces. Password sign-in requires an email verification code after password verification; Google sign-in remains unchanged. Admins can invite teammates. Workspace members and coordinators can create short links; links support expiry, trash and restore, QR codes stored in S3-compatible MinIO, temporary sharing, and click counts. Redirect click events are published to RabbitMQ and written to PostgreSQL by a background worker. Trashed links are erased after 30 days by a second worker. The frontend is React, TypeScript, Vite, and Tailwind CSS. The API is FastAPI with PostgreSQL and SQLModel.
+Snip is a multi-tenant URL shortener with company workspaces and role-based member management. It supports password sign-in with verification codes, Google sign-in, invitations, workspaces, expiring and trashable links, temporary sharing, QR codes, Redis-backed redirects and rate limits, click reporting, emails, and in-app notifications.
+
+The frontend is React, TypeScript, Vite, and Tailwind CSS. The API is FastAPI with SQLModel and PostgreSQL. RabbitMQ carries asynchronous jobs and events to dedicated workers, while Redis accelerates redirects and API rate limiting.
+
+## Features
+
+- Company workspaces with members, coordinators, and admins
+- OTP login, password reset, invitations, and Google OAuth
+- Short links with expiry, click limits, trash/restore, QR codes, and temporary shares
+- Redis redirect caching and sliding-window rate limits
+- Batched click persistence through RabbitMQ
+- Scheduled permanent deletion of links that remain in Trash
+- CSV and PDF reports with queued builds and status polling
+- RabbitMQ email delivery with retries and dead-letter queues
+- In-app notifications and per-user delivery preferences
+- Traffic-limit, report-ready, share-expiry, link-change, and member-disable events
 
 ## Requirements
 
-- Python 3.10 or newer
+- Python 3.9 or newer
 - [uv](https://docs.astral.sh/uv/) for backend dependencies
 - Node.js and npm
+- Docker, for local infrastructure containers
 - PostgreSQL
-- MinIO for QR code storage
-- RabbitMQ for background jobs
-- A local SMTP catcher such as Mailpit or MailHog for OTP and invite emails
+- Redis
+- RabbitMQ
+- MinIO or another S3-compatible object store
+- A local SMTP catcher such as Mailpit or MailHog
 - Google OAuth credentials if using Google sign-in
 
-## Configure services
+## Start local infrastructure
 
-Create a PostgreSQL database named `urlshortner` (or use another name and update the connection URL). Start MinIO with the project’s local defaults:
+Create a PostgreSQL database named `urlshortner`, or choose another name and update `DATABASE_URL`.
+
+Start Redis:
 
 ```sh
-docker run -p 9000:9000 -p 9001:9001 \
-  --name minio \
+docker run -d --name snip-redis \
+  -p 6379:6379 \
+  redis:7
+```
+
+Start MinIO:
+
+```sh
+docker run -d --name minio \
+  -p 9000:9000 \
+  -p 9001:9001 \
   -e MINIO_ROOT_USER=minioadmin \
   -e MINIO_ROOT_PASSWORD=minioadmin123 \
   -v minio_data:/data \
@@ -27,94 +55,134 @@ docker run -p 9000:9000 -p 9001:9001 \
   --console-address ":9001"
 ```
 
-MinIO’s API is at `http://localhost:9000` and its console is at `http://localhost:9001`. The backend expects an SMTP server at `localhost:1025` for OTP and magic-link email delivery.
+MinIO’s API is at `http://localhost:9000` and its console is at `http://localhost:9001`.
 
-Start the local RabbitMQ broker from the repository root:
+Start RabbitMQ from the repository root:
 
 ```sh
 docker compose up -d rabbitmq
 ```
 
-RabbitMQ’s AMQP port is `5672`; its management console is at `http://localhost:15672` (`snip` / `snipdev`).
+RabbitMQ’s AMQP port is `5672`. The management console is at `http://localhost:15672` with `snip` / `snipdev`.
 
-## Run the backend
+Start an SMTP catcher on port `1025`. Mailpit can also expose a web inbox:
 
-From the repository root, create `backend/.env` with the required settings:
+```sh
+docker run -d --name snip-mailpit \
+  -p 1025:1025 \
+  -p 8025:8025 \
+  axllent/mailpit:latest
+```
+
+The SMTP delivery address is `localhost:1025`; the Mailpit inbox is at `http://localhost:8025`.
+
+## Backend configuration
+
+Create `backend/.env` from the repository root:
 
 ```dotenv
 DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/urlshortner
 SECRET_KEY=replace-with-a-long-random-secret
+OTP_PEPPER=replace-with-a-different-random-secret
+CLICK_IP_HASH_SECRET=replace-with-another-random-secret
 BASE_URL=http://localhost:8000
 FRONTEND_URL=http://localhost:5173
 
-# Required by Google sign-in; use your Google OAuth client credentials.
-GOOGLE_CLIENT_ID=your-client-id
-GOOGLE_CLIENT_SECRET=your-client-secret
+REDIS_URL=redis://localhost:6379/0
 
-# Optional overrides; these match the local MinIO command above.
+RABBITMQ_URL=amqp://snip:snipdev@localhost:5672
+
 MINIO_ENDPOINT=http://localhost:9000
 MINIO_ACCESS_KEY=minioadmin
 MINIO_SECRET_KEY=minioadmin123
 MINIO_BUCKET=snip-qr-codes
 MINIO_REGION=us-east-1
-CLICK_IP_HASH_SECRET=replace-with-another-random-secret
-RABBITMQ_URL=amqp://snip:snipdev@localhost:5672
+
+# Required only for Google sign-in.
+GOOGLE_CLIENT_ID=your-client-id
+GOOGLE_CLIENT_SECRET=your-client-secret
+
+# Set only when requests arrive through a trusted reverse proxy.
+TRUST_PROXY=0
 ```
 
-Register `http://localhost:8000/oauth/google/callback` as an authorized Google OAuth redirect URI. `SECRET_KEY` is also used for OTP hashing if `OTP_PEPPER` is not set.
+Register `http://localhost:8000/oauth/google/callback` as an authorized Google OAuth redirect URI.
 
-Install dependencies, apply database migrations, and start FastAPI:
+Install dependencies and apply migrations:
 
 ```sh
 cd backend
 uv sync
 uv run alembic upgrade head
+```
+
+Start FastAPI:
+
+```sh
 uv run uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-The API is available at `http://localhost:8000`; interactive API documentation is at `http://localhost:8000/docs`.
+The API is available at `http://localhost:8000`; interactive documentation is at `http://localhost:8000/docs`.
 
-Run the click writer in a separate terminal from `backend/`:
+Redis remains optional for availability: if it is temporarily unavailable, redirects fall back to PostgreSQL and rate-limit checks fail open. RabbitMQ is required for click, report, email, trash, and notification background processing.
+
+## Run the background workers
+
+Run each worker in a separate terminal from `backend/`.
+
+### Click writer
 
 ```sh
 uv run python -m workers.click_writer
 ```
 
-It consumes `clicks.write`, inserts click rows in batches of up to 200, and retries failed batches before moving events to `clicks.write.dlq`. Queue progress is printed in the worker terminal.
+Consumes `clicks.write`, writes click rows to PostgreSQL in batches of up to 200, and retries failed batches. Unrecoverable events are sent to `clicks.write.dlq`.
 
-Run the trash eraser in another terminal from `backend/`:
+### Trash eraser
 
 ```sh
 uv run python -m workers.trash_eraser
 ```
 
-It consumes delayed `trash.erase` messages, permanently removes links still in Trash after 30 days, and skips links that have been restored or trashed again. Its queue progress is printed in the worker terminal.
+Consumes delayed `trash.erase` messages, permanently removes links that are still trashed after 30 days, and skips links that were restored or trashed again.
 
-Run the report worker in another terminal from `backend/`:
+### Report builder
 
 ```sh
 uv run python -m workers.report_worker
 ```
 
-Reports are requested with `POST /reports` and return a job ID with `202`. The worker builds CSV or PDF click reports, stores them in MinIO, and updates progress/status for frontend polling at `GET /reports/{id}`. Downloads are available for seven days. Build failures retry after 30 seconds, 2 minutes, and 10 minutes before going to `reports.build.dlq` and marking the report failed.
+Consumes `reports.build`, creates CSV or PDF reports, stores them in MinIO, and updates report status for `GET /reports/{report_id}`. Build failures retry after 30 seconds, 2 minutes, and 10 minutes, then move to `reports.build.dlq` and mark the report failed. Report downloads remain available for seven days.
 
-Run the email worker in another terminal from `backend/`:
+### Email sender
 
 ```sh
 uv run python -m workers.email_worker
 ```
 
-OTP, magic-link, and notification emails are published to RabbitMQ and sent through the existing SMTP service by this worker. Failed sends retry after 10 seconds, 1 minute, and 10 minutes, then move to `email.send.dlq`. Queue progress is printed in the worker terminal.
+Consumes `email.send.v2` and delivers OTP, invitation, password-reset, link-share, traffic-limit, and report-ready emails through localhost SMTP. Failures retry after 10 seconds, 1 minute, and 10 minutes, then move to `email.send.dlq`.
 
-Run the in-app notification worker in another terminal from `backend/`:
+### In-app notification worker
 
 ```sh
 uv run python -m workers.notification_worker
 ```
 
-Application events are published once to the `snip.events` topic exchange. The email worker and notification worker consume separate queues bound to the event types they handle, so either listener can retry independently. In-app notifications are stored in PostgreSQL and appear on the Notifications page; notification delivery preferences are stored in `notification_prefs`. The worker retries failed database writes three times before moving them to `notify.inapp.dlq`.
+Consumes application events from the `snip.events` topic exchange, stores in-app notifications in PostgreSQL, and applies notification preferences. Failures retry after 30 seconds, 2 minutes, and 10 minutes before moving to `notify.inapp.dlq`.
 
-The Notifications page includes report-ready, link-share, share-expiry, per-link traffic-limit, link-change, and member-disable events. Traffic-limit alerts fire when a link reaches the creator-configured clicks-per-minute limit and are deduplicated to at most one alert per link per minute.
+The email and notification listeners use separate durable queues, so each listener can retry independently. Queues are declared automatically when the API publisher or a worker starts.
+
+## RabbitMQ topology
+
+| Purpose | Exchange | Work queue | Retry/DLQ |
+| --- | --- | --- | --- |
+| Redirect clicks | `snip.clicks` | `clicks.write` | `clicks.retry`, `clicks.write.dlq` |
+| Scheduled trash | `snip.trash` | `trash.erase` | `trash.erase.retry`, `trash.erase.dlq` |
+| Emails | `snip.events` topic | `email.send.v2` | `email.retry.*`, `email.send.dlq` |
+| In-app events | `snip.events` topic | `notify.inapp` | `notify.inapp.retry.*`, `notify.inapp.dlq` |
+| Reports | default | `reports.build` | `reports.retry.*`, `reports.build.dlq` |
+
+The RabbitMQ management console can be used to inspect queue depth, dead-letter traffic, bindings, and consumer status.
 
 ## Run the frontend
 
@@ -131,20 +199,40 @@ Create `frontend/.env.local`:
 VITE_API_BASE_URL=http://localhost:8000
 ```
 
-Start the Vite development server:
+Start Vite:
 
 ```sh
 npm run dev
 ```
 
-Open the URL Vite prints (normally `http://localhost:5173`). To create a production build, run `npm run build` from `frontend/`.
+Open the URL printed by Vite, normally `http://localhost:5173`.
+
+Useful frontend commands:
+
+```sh
+npm run build
+npm run lint
+npm run test
+npm run preview
+```
 
 ## Main API areas
 
 - Authentication and OTP: `/auth`
 - Google OIDC: `/oauth`
-- Company invitations and magic-link password reset: `/invite`
-- Admin member management: `/members`
+- Invitations and password resets: `/invite`
+- Member management: `/members`
 - Workspaces: `/workspace`
-- Links, QR codes, sharing, and redirects: `/links` and `/r/{short_code}`
+- Links, QR codes, sharing, trash, and redirects: `/links` and `/r/{short_code}`
+- CSV/PDF reports: `/reports`
+- Notifications and preferences: `/notifications` and `/notification-preferences`
 - Health checks: `/health/api` and `/health/db`
+
+## Startup checklist
+
+1. Start PostgreSQL, Redis, RabbitMQ, MinIO, and the SMTP catcher.
+2. Configure `backend/.env`.
+3. Run `uv run alembic upgrade head`.
+4. Start the FastAPI server.
+5. Start the required workers in separate terminals.
+6. Configure `frontend/.env.local` and start Vite.
